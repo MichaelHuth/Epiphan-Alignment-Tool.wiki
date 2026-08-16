@@ -250,3 +250,66 @@ In practice, PLL should usually be tuned first, since a badly-detuned PLL
 distorts the stripe pattern in ways that would make sample-phase's
 contrast-maximization measurement noisier -- but the tool does not enforce
 an ordering; both can be run (not simultaneously) in either order.
+
+== Related diagnostic: the horizontal-sync-jitter panel ==
+
+The scope panel's lowest of its three views, labeled "Horizontal sync
+position (per-scanline jitter)," is built from the same intersection-finding
+technique as PLL tuning, but measures a different quantity: '''line-to-line
+jitter in the source's horizontal sync''', not PLL detuning.
+
+=== How it's built ===
+
+For every scanline in the stripe band, <code>compute_scope</code> builds
+that '''single line's own''' odd/even column trace (<code>scanline_curves</code>,
+no averaging across rows -- unlike <code>measure_dist</code>/
+<code>measure_flatness</code>, which deliberately average over many rows)
+and finds where it first crosses, via <code>get_detuned</code>. That
+crossing's column position becomes <code>det.hpos</code>. Across all
+scanlines that produced a valid crossing, the '''earliest''' such position
+is taken as a reference, and each scanline's crossing is plotted at
+<code>x = hpos &minus; hposmin</code>, <code>y = scanline row</code>. One
+white pixel per scanline -- the x-axis is position along the line where
+that scanline's own drift-crossing occurred, and the y-axis is which
+scanline it came from.
+
+=== What it tells you ===
+
+Per the physics established above: the frequency mismatch behind the
+per-pixel drift is reset by horizontal sync at the start of every line, so
+for a '''fixed''' PLL detuning, the drift-vs-x curve should be an
+identical, repeatable function of x on every scanline -- the crossing
+should land at exactly the same column every time. If that held perfectly,
+this panel would show a single tight vertical line of white pixels at
+<code>x = 0</code> (every scanline agreeing).
+
+What a real signal shows instead -- pixels spread across multiple
+x-positions rather than one column -- is the '''deviation''' from that
+ideal. Since detuning itself doesn't change frame to frame (it's a fixed
+<code>pllshift</code>), that spread isn't measuring detuning at all; it's
+measuring '''inconsistency in how precisely the sample clock re-locks to
+horizontal sync from one line to the next''' -- jitter in the source's own
+hsync pulse timing, in the capture card's own per-line sync recovery, or
+both. That's a distinct failure mode from what the gradient and pixel-scan
+panels above it show: those assume a stable line-to-line phase reference
+and reconstruct off of it, while this panel is effectively checking whether
+that assumption holds.
+
+=== Reading the panel ===
+
+* A '''narrow, tightly-clustered''' column of white pixels means clean,
+  stable horizontal sync -- good conditions for the equivalent-time
+  reconstruction the other panels depend on.
+* A '''wide horizontal scatter''' means real hsync jitter, which would also
+  explain noisier-looking scope/gradient reconstructions and difficulty
+  getting PLL tuning to converge tightly, since <code>measure_dist</code>
+  and <code>measure_flatness</code> implicitly assume that same stable
+  per-line phase reference.
+* A '''gap''' at some scanline (no white pixel on that row) means that
+  scanline failed <code>get_detuned</code>'s validity check and was
+  skipped -- it's missing data, not zero jitter.
+* Because this is a raw per-scanline scatter with no smoothing, the
+  '''shape''' of the spread is informative too, not just its width: a
+  random scatter suggests plain noise, while a visible periodic pattern
+  down the y-axis would point to something more structured (e.g.
+  interference at a specific rate) rather than unstructured jitter.
