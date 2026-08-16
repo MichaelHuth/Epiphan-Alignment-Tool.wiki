@@ -1,0 +1,252 @@
+= Sample Phase and PLL Tuning in Epiphan Align Tool =
+
+This page describes, in implementation-level detail, how Epiphan Align Tool
+finds two of the trickiest capture-card parameters automatically: the
+'''sample phase''' (set by AUTO alignment) and the '''pixel-clock PLL shift'''
+(set by the standalone TUNE PLL action). Both work against the same region of
+the test pattern -- the alternating black/white vertical stripe band at
+61%-80% of frame height -- but solve different problems and use different
+techniques.
+
+Source: <code>vgagrabber/align.py</code> (<code>_findphase</code>) and
+<code>vgagrabber/pll_tune.py</code> (<code>PllTuner</code>).
+
+== Background: the stripe test pattern ==
+
+The relevant band of the test pattern is a vertical column of pixels that
+alternates black/white '''every single source pixel''' -- not every N
+pixels. That one-pixel period is what makes both techniques below possible:
+comparing "every even captured column" against "every odd captured column"
+only means anything if the source itself flips at exactly that period.
+
+== Sample phase optimization ==
+
+=== The problem ===
+
+The capture card's ADC samples the analog signal at some fixed rate; the
+'''sample phase''' parameter (range 0-31) shifts '''when''', within one
+pixel-clock period, each sample is taken. Sample at the wrong moment and
+each captured pixel is a blend of two adjacent source pixels -- on the
+alternating stripe pattern this shows up as reduced contrast between
+"black" and "white" columns, and in normal content as horizontal blur and
+ringing.
+
+=== The algorithm (<code>AutoAligner._findphase</code>) ===
+
+This runs after black/white (offset/gain) calibration and horizontal/
+vertical sync alignment are already done, as the last step before AUTO
+alignment reports done. It is a simple, exhaustive '''one-frame-per-
+candidate sweep''' over all 32 possible phase values:
+
+# For the current <code>gp.phase</code> value, average pixel intensity
+  over the full stripe band (all rows and all three color channels)
+  separately for '''even-indexed columns''' and '''odd-indexed columns'''.
+  Store the two averages as <code>vmin[phase]</code> and
+  <code>vmax[phase]</code>.
+# Increment <code>gp.phase</code> and grab the next frame.
+# Repeat for all phases <code>0..31</code>.
+# Once every phase has been measured, pick
+  <code>phase = argmax(|vmin[phase] - vmax[phase]|)</code> -- the phase
+  that produced the '''largest measured contrast''' between the
+  even/odd stripe columns -- and apply it.
+
+=== Why this works ===
+
+At the correct sample phase, each captured column samples squarely in the
+middle of one source pixel, so black columns read as fully black and white
+columns read as fully white -- maximum contrast. At an incorrect phase, each
+sample straddles the boundary between two source pixels, blending black and
+white together and '''reducing''' the even/odd contrast. The phase that
+maximizes <code>|even_avg - odd_avg|</code> is therefore the phase that
+samples closest to the center of each source pixel. Because there are only
+32 candidates and each is cheap to score, an exhaustive sweep is simpler and
+more robust than any hill-climbing approach, with no risk of local optima.
+
+<img width="880" height="460" alt="sample_phase_sweep" src="https://github.com/user-attachments/assets/7db0ee67-039d-40ee-a8af-91870fd28d0d" />
+
+== PLL shift optimization ==
+
+=== The problem ===
+
+The <code>pllshift</code> parameter tunes the capture card's own pixel-clock
+PLL against the source's dot clock. Unlike sample phase, this is not a small
+bounded search space with an easily-scored objective -- there is no direct
+"how well locked am I" reading from a single frame. TUNE PLL instead reuses
+the same equivalent-time-sampling technique that drives the scope/gradient
+diagnostic panel.
+
+=== The physics: equivalent-time sampling ===
+
+At the true optimal PLL setting, the capture card's sample clock runs at
+exactly the source's pixel-clock frequency, so every scanline samples the
+alternating stripe pattern at (statistically) the same phase relative to the
+source pixel edges. Averaged over many scanlines, the "even captured
+columns" trace and the "odd captured columns" trace stay flat and separated
+-- two horizontal lines, one near black, one near white.
+
+If <code>pllshift</code> is off by even a small amount, there is a residual
+'''frequency''' mismatch (not just a phase offset) between the two clocks.
+The source's horizontal sync re-triggers -- and thereby re-phases -- the
+capture card's sample clock at the start of every scanline, so this
+frequency mismatch never gets the chance to accumulate '''across'''
+scanlines; it only has one line's duration to build up before being reset.
+Instead, the drift shows up '''within''' a single scanline: as sampling
+proceeds pixel by pixel along the line, the small per-pixel phase error
+keeps accumulating, so the effective sample position walks slowly away from
+the true pixel center the further along the line you look. This is exactly
+the equivalent-time-sampling technique used elsewhere in this tool to
+reconstruct a sub-pixel-clock-period rise/fall curve. Here, that same
+per-pixel drift is used diagnostically: as the effective sample phase walks
+across the width of the line, the even and odd column traces gradually
+converge and '''cross''' at some horizontal position. Averaging this
+pattern over many scanlines (identical on every line, since the underlying
+frequency error is constant line to line) is purely noise reduction -- it
+is not part of the drift mechanism itself.
+
+<code>vgagrabber/scope.py</code>'s <code>find_intersections</code> finds
+that first crossing point (per R/G/B channel) as the first sign change of
+<code>(even - odd)</code> across the visible width. <code>measure_dist</code>
+in <code>pll_tune.py</code> takes the '''spacing between the first two
+crossings''' as a single scalar:
+
+* '''Large detuning''' &rarr; fast drift &rarr; crossings occur close
+  together (small <code>dist</code>).
+* '''Small detuning''' &rarr; slow drift &rarr; crossings occur far apart
+  (large <code>dist</code>).
+* '''Zero (or near-zero) detuning''' &rarr; the drift is too slow to
+  produce '''any''' crossing within the finite frame width at all --
+  <code>measure_dist</code> returns <code>None</code>. This "no crossing
+  found" condition is the '''dead zone''': a contiguous range of
+  <code>pllshift</code> values around the true optimum that are
+  indistinguishable from each other by this test alone.
+
+<img width="900" height="760" alt="equivalent_time_sampling" src="https://github.com/user-attachments/assets/69ef1171-0651-498f-b2b1-46dbbc74e38b" />
+
+=== Why a naive hill-climb doesn't work ===
+
+<code>dist</code> is only a clean, unimodal (single-peaked) function of
+<code>pllshift</code> '''locally'''. At large detuning, the sample-vs-source
+drift is fast enough that multiple oscillation cycles fit within one frame
+width, and the intersection finder can lock onto an aliasing artifact that
+looks like a local peak but isn't the true one. A pure local hill-climb
+started far from the true optimum was confirmed in testing to walk straight
+into one of these aliases and confidently report the wrong PLL value. This
+is why the tuner is a four-stage state machine rather than a single search.
+
+=== The four-stage state machine (<code>PllTuner</code>) ===
+
+==== Stage 1: Coarse scan ====
+
+Sparsely samples outward from the starting <code>pllshift</code> in both
+directions (step 10, up to 200 counts each way), recording <code>dist</code>
+at each point. This stage's only job is to get '''close''' to the dead zone
+without being fooled by aliasing -- a coarse, widely-spaced scan can't
+resolve a single narrow alias peak the way a fine-stepped local search
+could. If a sample lands directly inside the dead zone, the scan stops
+early. Otherwise, the candidate with the '''largest''' measured
+<code>dist</code> (i.e. closest to lock without measuring inside it) seeds
+the next stage.
+
+If the scan is running and the signal breaks (hardware lost lock), the
+caller reports that via <code>report_unsafe()</code> instead of
+<code>step()</code> for that tick, and the scan simply treats that direction
+as exhausted and moves on -- coarse scan is the only stage expected to probe
+into potentially-unsafe territory.
+
+<img width="920" height="460" alt="pll_coarse_and_hillclimb" src="https://github.com/user-attachments/assets/3240dd23-0bf6-4a8b-b438-bd7307cc9fdc" />
+
+==== Stage 2: Local hill-climb ====
+
+A pattern-search (Hooke-Jeeves-style) hill climb from the coarse scan's seed
+point: step doubles after each improving move, and halves-then-reverses
+direction on a non-improving move, rather than doubling blindly -- plain
+doubling alone risks jumping clean over a dead zone narrower than the
+current step size. This continues until a candidate lands genuinely inside
+the dead zone (<code>dist is None</code>).
+
+==== Stage 3: Boundary refinement ====
+
+From a point already confirmed inside the zone, this stage finds both
+edges precisely:
+
+# '''Exponential search''': step outward (doubling each time) until
+  stepping back '''out''' of the zone, bracketing the edge between a known
+  in-zone point and a known out-of-zone point. No overshoot risk here --
+  the goal is just to bracket the first crossing, not land inside a
+  possibly-narrow target.
+# '''Binary search''': repeatedly bisect the bracket, narrowing it until
+  the in-zone and out-of-zone bounds are adjacent integers.
+
+This runs once outward in the positive direction (finding
+<code>right_boundary</code>) and once in the negative direction (finding
+<code>left_boundary</code>).
+
+<img width="900" height="480" alt="pll_boundary_refinement" src="https://github.com/user-attachments/assets/b13d9d73-2cbc-46ed-8bfa-58266ab82b8c" />
+
+==== Stage 4: Flatness sweep ====
+
+The dead zone's boundaries answer "in the zone or not," a '''binary'''
+test -- every <code>pllshift</code> inside <code>[left_boundary,
+right_boundary]</code> reads as equally "optimal" by that test alone, even
+though the actual residual clock-frequency mismatch keeps varying
+continuously underneath it. Simply taking the midpoint of the bracketed
+zone (the earlier, simpler design) throws this information away.
+
+Direct measurement confirmed the gap is real: within one observed dead zone
+of <code>[-1, 1]</code>, the (even-odd) curve's drift slope was
+'''roughly 600x smaller''' at the zone's center than at either edge, even
+though <code>find_intersections</code> could not distinguish the three
+points at all.
+
+So instead, every '''integer''' <code>pllshift</code> in the bracketed zone
+is measured directly -- one frame grab each, cheap since the zone is narrow
+-- using <code>measure_flatness</code>: a straight-line fit
+(<code>numpy.polyfit</code>, degree 1) of the <code>(even - odd)</code>
+stripe-curve difference against horizontal position, averaged across R/G/B.
+Lower absolute slope means flatter, i.e. closer to genuine zero-drift lock.
+The candidate with the lowest score becomes <code>final_pllshift</code>.
+
+<img width="880" height="460" alt="pll_flatness_sweep" src="https://github.com/user-attachments/assets/c7c9b918-385d-4996-947f-0e9e0294596c" />
+
+=== Summary table ===
+
+{| class="wikitable"
+! Stage !! Goal !! Method !! Terminates when
+|-
+| 1. Coarse scan || Find the rough neighborhood of the dead zone without
+  being fooled by aliasing || Sparse fixed-step scan outward in both
+  directions || A sample lands in the zone, or the offset limit is reached
+|-
+| 2. Local hill-climb || Reach a point genuinely inside the dead zone ||
+  Pattern search (double on improvement, halve-and-reverse on failure) ||
+  A candidate measures <code>dist is None</code>
+|-
+| 3. Boundary refinement || Pinpoint both exact edges of the dead zone ||
+  Exponential bracket search, then binary search || In-bound and out-bound
+  are adjacent integers
+|-
+| 4. Flatness sweep || Pick the best point '''within''' the dead zone ||
+  Exhaustively measure drift slope at every integer in the bracket ||
+  Every point in the bracket has been measured
+|}
+
+=== Safety ===
+
+<code>pllshift</code> pushed far enough off can make the hardware lose lock
+on the source signal entirely, not just degrade the picture. Only the
+coarse-scan stage is designed to probe into that kind of risk (it's the
+only stage that moves far from an already-known-good starting point); every
+later stage only ever visits values the earlier stages already confirmed
+safe. If the caller detects the signal broke outside the coarse-scan stage,
+the tuner treats that as unexpected and stops rather than guessing further.
+
+== Relationship between the two ==
+
+AUTO alignment (which sets sample phase, along with sync position and
+offset/gain) and TUNE PLL (which sets <code>pllshift</code>) are
+deliberately kept as '''separate, mutually-exclusive actions''', matching
+the original Java tool's design: AUTO never touches <code>pllshift</code>.
+In practice, PLL should usually be tuned first, since a badly-detuned PLL
+distorts the stripe pattern in ways that would make sample-phase's
+contrast-maximization measurement noisier -- but the tool does not enforce
+an ordering; both can be run (not simultaneously) in either order.
